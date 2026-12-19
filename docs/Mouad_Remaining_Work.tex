@@ -1,0 +1,108 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,booktabs,array,enumitem,xcolor,hyperref}
+\usepackage{microtype}
+\hypersetup{colorlinks=true,linkcolor=black,urlcolor=blue}
+\setlist{itemsep=2pt,topsep=3pt}
+\newcommand{\cmd}[1]{{\ttfamily\small\hyphenchar\font=`\-\relax #1}}
+\emergencystretch=3em
+\definecolor{box}{HTML}{F2F5F9}
+\sloppy
+\begin{document}
+
+{\LARGE\bfseries EnergyTwin Smart: what is left for Mouad}\\[3pt]
+{\large Spring Boot / JEE part \textemdash{} threshold-service, dashboard, monitoring, tests}\\[2pt]
+\textcolor{gray}{Group G2 \textbullet{} the backend folder is \cmd{EnergyTwin\_Projet\_fixes/backend}}
+
+\section*{1. Where we are}
+Hossam finished the foundation and the data/forecast chain (about 70\,\% of the backend). All of it builds with \cmd{mvn install} and its JUnit tests pass.
+
+\begin{center}\small
+\begin{tabular}{llp{7.2cm}}
+\toprule
+Service & Port & Status \\
+\midrule
+common (events, JWT helper) & \textemdash & done, shared by every service \\
+discovery-server (Eureka) & 8761 & done \\
+api-gateway & 8080 & done: JWT check, routes already declared for your service \\
+auth-service & 8084 & done: register, login, refresh, roles \\
+meter-service & 8081 & done: CSV import, observations, window \\
+energy-forecast-service & 8082 & done: forecast, compare, accuracy, publishes \cmd{ForecastCreated} \\
+ai-inference (Python) & 8000 & exists (XGBoost, LSTM) \\
+\textbf{threshold-service} & \textbf{8083} & \textbf{to build (you)} \\
+\textbf{dashboard} & \textbf{3000} & \textbf{to build (you)} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section*{2. Your tasks}
+
+\subsection*{A. threshold-service (Sprint 6) \textemdash{} about 30\,\% of the backend}
+Follow the same layers as the other services (Controller, Service, Repository, Entity, DTO). Copy the structure of \cmd{meter-service}: its \cmd{pom.xml}, \cmd{application.yml} and \cmd{application-dev.yml} (H2, no broker), and \cmd{SecurityConfig} (it already uses the shared \cmd{JwtBearerFilter}). Add the module to the parent \cmd{pom.xml}.
+
+\begin{enumerate}
+\item \textbf{Database} (\cmd{threshold\_db}, Flyway \cmd{V1\_\_init.sql}): table \cmd{threshold}(id, building\_id, name, value, unit, level WARNING/CRITICAL, active, created\_by, created\_at) and table \cmd{alert}(id, threshold\_id, building\_id, forecast\_id, predicted\_value, threshold\_value, prediction\_for, status OPEN/ACKNOWLEDGED/CLOSED, raised\_at, ack\_by, ack\_at). No foreign key to other services' databases.
+\item \textbf{REST API} (design document, section 2.8):
+ \begin{itemize}
+ \item \cmd{POST/GET /api/thresholds}, \cmd{PUT/DELETE /api/thresholds/\{id\}} (a user edits only their own thresholds: 403 otherwise; 409 on a duplicate).
+ \item \cmd{GET /api/alerts} (filters \cmd{buildingId}, \cmd{status}, paging) and \cmd{PATCH /api/alerts/\{id\}/ack} (409 if already acknowledged).
+ \item The user id is the JWT subject (\cmd{Authentication.getName()}).
+ \end{itemize}
+\item \textbf{Alert rule} (\cmd{AlertEvaluator}): when a \cmd{ForecastCreated} arrives, compare \cmd{predictedValue} (you may also test \cmd{intervalHigh}) with every active threshold of that building; if it is higher, create an \cmd{Alert} (status OPEN). Make it idempotent: one alert per (forecastId, thresholdId); a replayed message must not create a second one.
+\item \textbf{RabbitMQ}: consume \cmd{ForecastCreated} from queue \cmd{threshold.q.forecasts} (routing key \cmd{forecast.created}); publish \cmd{AlertRaised} to exchange \cmd{energytwin.events}, routing key \cmd{threshold.alert.raised}. The queue and its dead-letter queue are already declared by forecast-service (see \cmd{RabbitConfig}); declare them with the same arguments. Copy the JSON converter from \cmd{RabbitConfig} (trusted package \cmd{ma.emsi.energytwin.common.events}). Event classes are in \cmd{common}; do not redefine them.
+\item \textbf{WebSocket}: STOMP endpoint \cmd{/ws/alerts}; push each new \cmd{AlertDto} to subscribers (topic per building is a good idea).
+\item \textbf{Tests} (JUnit, \cmd{@ActiveProfiles("test")}, same pattern as \cmd{MeterFlowTest}): create a threshold, simulate a forecast event above it, check one alert is created, replay the event and check there is still one, acknowledge it, check the 403/404/409 cases.
+\end{enumerate}
+
+\subsection*{B. Dashboard (Sprint 7)}
+React (Vite) project in a new folder \cmd{frontend/}, served on port 3000. It talks only to the gateway (\cmd{http://localhost:8080}); CORS for ports 3000 and 5173 is already configured there.
+\begin{itemize}
+\item Login page (\cmd{POST /api/auth/login}); keep the access token, send \cmd{Authorization: Bearer}, refresh with \cmd{/api/auth/refresh}.
+\item Main page: building selector (\cmd{GET /api/buildings}), consumption history (\cmd{GET /api/observations}), latest forecast with the 90\,\% interval (\cmd{POST /api/predictions}), open alerts (live through the WebSocket).
+\item Thresholds page (create, edit, delete) and alerts page (acknowledge).
+\item Model comparison and accuracy page (\cmd{POST /api/predictions/compare}, \cmd{GET /api/predictions/accuracy}).
+\item CSV import page (\cmd{POST /api/data/import}, then poll \cmd{GET /api/data/import/\{jobId\}}).
+\end{itemize}
+
+\subsection*{C. Operations and quality (Sprint 7)}
+\begin{itemize}
+\item Add \cmd{threshold-service} (and the dashboard) to \cmd{docker-compose.yml}; run the whole stack once with \cmd{docker compose up --build} and fix what breaks. \textit{This has never been run yet.}
+\item Monitoring: Micrometer + Prometheus endpoint on every service, a Grafana dashboard; tracing with Zipkin.
+\item Config Server (port 8888) if the group keeps it in the architecture; otherwise remove it from the report.
+\item REST tests (Postman collection or \cmd{requests.http}) for every endpoint of your service, and a load test through the gateway.
+\item Short demo script: import CSV, forecast, threshold crossed, alert on the dashboard.
+\end{itemize}
+
+\section*{3. Things you must know}
+\begin{itemize}
+\item \textbf{Run without Docker:} \cmd{mvn -pl threshold-service spring-boot:run -Dspring-boot.run.profiles=dev} (H2, no broker, no Eureka). The shared dev JWT secret is in each \cmd{application.yml}; \cmd{requests.http} shows how to log in.
+\item \textbf{Secrets:} never commit \cmd{.env}; use \cmd{.env.example} as the template.
+\item \textbf{Identity:} services trust only the verified JWT; the gateway removes any client-supplied \cmd{X-User-Id} header.
+\item \textbf{Open point for the WebSocket:} browsers cannot send an \cmd{Authorization} header on a WebSocket handshake, and the gateway currently asks for one on \cmd{/ws/**}. Proposed fix: the gateway lets the handshake through, and threshold-service checks the token in the STOMP CONNECT frame. Hossam changes the gateway once you confirm.
+\item \textbf{Data:} \cmd{backend/sample-data/sample\_B\_72h.csv} is a 72-hour Household window; forecasts need 72 hourly observations of a building.
+\item The Python service must be started separately: in \cmd{inference\_service/}, \cmd{python -m uvicorn app:app --port 8000}.
+\end{itemize}
+
+\section*{4. Definition of done}
+\begin{itemize}
+\item \cmd{mvn install} passes with your tests; no secret in the repository.
+\item From the dashboard: log in, import a CSV, get a forecast with its interval, create a threshold, see the alert appear live, acknowledge it.
+\item Your section of the \cmd{README.md}: how to run, the endpoints, the events.
+\end{itemize}
+
+\section*{5. Suggested order}
+\begin{center}\small
+\begin{tabular}{cp{12cm}}
+\toprule
+Step & Work \\
+\midrule
+1 & Read \cmd{backend/README.md} and the design document (sections 2.8, 2.9, 2.10); run the existing services in dev mode. \\
+2 & threshold-service: entities, repositories, thresholds REST, tests. \\
+3 & Alerts: evaluator, RabbitMQ consumer and producer, acknowledge, WebSocket, tests. \\
+4 & Dashboard: login, main page, thresholds and alerts pages, then comparison and import pages. \\
+5 & Docker Compose run, monitoring, REST and load tests, demo script. \\
+\bottomrule
+\end{tabular}
+\end{center}
+\end{document}
